@@ -46,18 +46,20 @@ const CONFIG = {
   REJECT_DUPLICATE_EMAILS: true,
 
   // Optional emails (each failure is logged but never breaks the registration).
-  SEND_CONFIRMATION_EMAIL: false, // email the registrant a copy
   ORGANIZER_NOTIFY_EMAIL: '', // e.g. 'wacci2026@gmail.com' — empty = disabled
   CONTACT_EMAIL: 'wacci2026@gmail.com',
+  CONFIRMATION_FROM: 'wacci2026@gmail.com',
 
   // Text shown in the sheet / emails. Keep in sync with src/lib/registration.ts.
-  ADVANCED_FEE: 'US$100',
-  STANDARD_FEE: 'US$130',
-  ADVANCED_DEADLINE: 'November 11',
-  RECEIPT_UPLOAD_URL: 'https://forms.gle/JUQLd4nAq2gkP4tq5',
+  ADVANCED_FEE: 'US$150',
+  STANDARD_FEE: 'US$180',
+  ADVANCED_DEADLINE: '9 December 2026',
+  CONFIRMATION_LOGO_URL: 'https://wacci2026.github.io/images/wacci-122x64.png',
+  CONFIRMATION_BANNER_URL: 'https://wacci2026.github.io/images/hero/pucon.png',
 
   LOCK_TIMEOUT_MS: 25000,
-  MAX_PAYLOAD_CHARS: 10000,
+  MAX_PAYLOAD_CHARS: 7 * 1024 * 1024, // 5 MB PDF encoded as base64 plus JSON
+  MAX_RECEIPT_BYTES: 5 * 1024 * 1024,
   IDEMPOTENCY_TTL_SECONDS: 21600, // 6 h (CacheService maximum)
 };
 
@@ -76,8 +78,13 @@ const COLUMNS = [
   { key: 'paperIds', title: 'Paper IDs' },
   { key: 'position', title: 'Position' },
   { key: 'travelGrant', title: 'Travel Grant' },
+  { key: 'feeWaiver', title: 'Registration Fee Waiver' },
   { key: 'codeOfConduct', title: 'Code of Conduct' },
   { key: 'feeOption', title: 'Registration Fee' },
+  { key: 'receiptToken', title: 'Receipt Upload Token' },
+  { key: 'receiptUrl', title: 'Payment Receipt PDF' },
+  { key: 'receiptUploadedAt', title: 'Receipt Uploaded At' },
+  { key: 'confirmationEmailSentAt', title: 'Confirmation Email Sent At' },
 ];
 
 // Optional organizer columns: filled with a default ONLY if the header exists.
@@ -98,6 +105,10 @@ const OPTIONS = {
     postdoc: 'Postdoc',
     professor: 'Professor',
   },
+  feeWaiver: {
+    yes: 'Yes',
+    no: 'No',
+  },
   travelGrant: {
     yes: 'Yes',
     no: 'No',
@@ -107,8 +118,8 @@ const OPTIONS = {
     decline: 'No, I don’t accept',
   },
   feeOption: {
-    advanced: 'Advanced fee (' + CONFIG.ADVANCED_FEE + ' before ' + CONFIG.ADVANCED_DEADLINE + ')',
-    later: 'Pay later (' + CONFIG.STANDARD_FEE + ')',
+    advanced: 'Advance fee (' + CONFIG.ADVANCED_FEE + ' by ' + CONFIG.ADVANCED_DEADLINE + ')',
+    later: 'Pay after ' + CONFIG.ADVANCED_DEADLINE + ' (' + CONFIG.STANDARD_FEE + ')',
   },
 };
 
@@ -144,6 +155,12 @@ function doPost(e) {
       console.warn('Honeypot triggered; submission ignored.');
       return json_({ ok: true, submissionId: 'WACCI-' + shortId_() });
     }
+
+    if (input.action === 'uploadReceipt') return json_(uploadReceipt_(input));
+    if (input.action === 'resumeReceiptUpload') {
+      return json_(recoverReceipt_(input));
+    }
+    if (input.action && input.action !== 'register') return json_(fail_('BAD_REQUEST', 'Unknown action.'));
 
     const result = validate_(input);
     if (!result.ok) return json_(result);
@@ -215,6 +232,7 @@ function validate_(input) {
     paperIds: str_(input.paperIds),
     position: str_(input.position),
     travelGrant: str_(input.travelGrant),
+    feeWaiver: str_(input.feeWaiver),
     codeOfConduct: str_(input.codeOfConduct),
     feeOption: str_(input.feeOption),
   };
@@ -228,7 +246,8 @@ function validate_(input) {
   if (!d.institution) errors.institution = 'Please enter your institution or company.';
   else if (d.institution.length > LIMITS.institution) errors.institution = 'Maximum ' + LIMITS.institution + ' characters.';
 
-  if (d.country.length > LIMITS.country) errors.country = 'Maximum ' + LIMITS.country + ' characters.';
+  if (!d.country) errors.country = 'Please select your country of origin.';
+  else if (d.country.length > LIMITS.country) errors.country = 'Maximum ' + LIMITS.country + ' characters.';
 
   if (!has_(OPTIONS.authorStatus, d.authorStatus)) errors.authorStatus = 'Please select a valid option.';
 
@@ -244,18 +263,22 @@ function validate_(input) {
 
     if (!has_(OPTIONS.position, d.position)) errors.position = 'Please select your position.';
 
-    const asksGrant = d.position === 'student' || d.position === 'postdoc';
+    const asksGrant = d.position === 'student';
     if (asksGrant) {
-      // Required when asked (only the Country question is optional).
-      if (!has_(OPTIONS.travelGrant, d.travelGrant)) errors.travelGrant = 'Please select an option.';
+      // Required when asked; Chilean students skip only the travel grant.
+      if (d.country.toLowerCase() === 'chile') d.travelGrant = '';
+      else if (!has_(OPTIONS.travelGrant, d.travelGrant)) errors.travelGrant = 'Please select an option.';
+      if (!has_(OPTIONS.feeWaiver, d.feeWaiver)) errors.feeWaiver = 'Please select an option.';
     } else {
-      d.travelGrant = ''; // Professors are not asked (Google Form skip logic).
+      d.travelGrant = ''; // Funding questions are only asked to students.
+      d.feeWaiver = '';
     }
   } else {
     // Non-authors skip the Attendance and Travel Grant sections.
     d.paperIds = '';
     d.position = '';
     d.travelGrant = '';
+    d.feeWaiver = '';
   }
 
   if (!has_(OPTIONS.codeOfConduct, d.codeOfConduct)) errors.codeOfConduct = 'Please select an option.';
@@ -306,9 +329,14 @@ function saveRegistration_(d, token) {
   const tsIdx = headerMap.index[normalizeHeader_('Timestamp')];
 
   const submissionId = 'WACCI-' + shortId_();
+  const receiptToken = Utilities.getUuid();
   const values = {
     timestamp: '', // set inside the lock so the sheet stays in chronological order
     submissionId: submissionId,
+    receiptToken: receiptToken,
+    receiptUrl: '',
+    receiptUploadedAt: '',
+    confirmationEmailSentAt: '',
     fullName: d.fullName,
     email: d.email,
     institution: d.institution,
@@ -317,6 +345,7 @@ function saveRegistration_(d, token) {
     paperIds: d.paperIds,
     position: d.position ? OPTIONS.position[d.position] : '',
     travelGrant: d.travelGrant ? OPTIONS.travelGrant[d.travelGrant] : '',
+    feeWaiver: d.feeWaiver ? OPTIONS.feeWaiver[d.feeWaiver] : '',
     codeOfConduct: OPTIONS.codeOfConduct[d.codeOfConduct],
     feeOption: OPTIONS.feeOption[d.feeOption],
   };
@@ -352,7 +381,7 @@ function saveRegistration_(d, token) {
         ok: false,
         code: 'DUPLICATE_EMAIL',
         message:
-          'This email is already registered. To change your registration, please write to ' +
+          'This email is already registered. To upload a pending receipt, choose Resume receipt upload in Notes. For registration changes, write to ' +
           CONFIG.CONTACT_EMAIL +
           '.',
         fieldErrors: { email: 'This email is already registered.' },
@@ -363,7 +392,7 @@ function saveRegistration_(d, token) {
     sheet.appendRow(row);
     SpreadsheetApp.flush(); // the next request's duplicate check must see this row
 
-    const response = { ok: true, submissionId: submissionId };
+    const response = { ok: true, submissionId: submissionId, receiptToken: receiptToken };
     if (cacheKey) {
       // Kept inside the lock: otherwise a retry arriving right now would get DUPLICATE_EMAIL
       // instead of "already processed".
@@ -390,6 +419,100 @@ function cachedResponse_(cache, cacheKey) {
   const previous = JSON.parse(cached);
   previous.alreadyProcessed = true;
   return previous;
+}
+
+function recoverReceipt_(input) {
+  const email = str_(input.email).toLowerCase();
+  if (email.length > LIMITS.email || !EMAIL_REGEX.test(email)) {
+    return fail_('INVALID_EMAIL', 'Enter the email address you used to register.');
+  }
+  const unavailable = fail_('NO_PENDING_RECEIPT', 'No pending receipt was found for this email. Check the email you used to register. If you already uploaded your receipt, check your inbox for the confirmation.');
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(CONFIG.LOCK_TIMEOUT_MS)) return fail_('BUSY', 'The server is busy. Please try again.');
+  try {
+    const sheet = getSheet_();
+    const map = getHeaderMap_(sheet);
+    const index = function (title) { return map.index[normalizeHeader_(title)] + 1; };
+    const count = sheet.getLastRow() - 1;
+    const emails = count > 0 ? sheet.getRange(2, index('Email'), count, 1).getDisplayValues() : [];
+    const matches = [];
+    for (let i = 0; i < emails.length; i++) {
+      if (str_(emails[i][0]).toLowerCase() === email) matches.push(i + 2);
+    }
+    if (matches.length !== 1) return unavailable;
+    const row = matches[0];
+    const submissionId = sheet.getRange(row, index('Submission ID')).getDisplayValue();
+    if (!/^WACCI-[A-F0-9]{8}$/.test(submissionId) ||
+        sheet.getRange(row, index('Payment Receipt PDF')).getDisplayValue()) {
+      return unavailable;
+    }
+
+    const cache = CacheService.getScriptCache();
+    const key = 'receipt_recovery_' + submissionId;
+    const receiptToken = cache.get(key) || Utilities.getUuid();
+    cache.put(key, receiptToken, 30 * 60);
+    return { ok: true, submissionId: submissionId, receiptToken: receiptToken };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Private Drive file; only a link is stored in Sheets. Never grant public sharing. */
+function uploadReceipt_(input) {
+  const submissionId = str_(input.submissionId);
+  const receiptToken = str_(input.receiptToken);
+  if (!/^WACCI-[A-F0-9]{8}$/.test(submissionId) || !/^[a-f0-9-]{36}$/i.test(receiptToken)) {
+    return fail_('UNAUTHORIZED', 'Invalid receipt upload reference.');
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(CONFIG.LOCK_TIMEOUT_MS)) return fail_('BUSY', 'The server is busy. Please try again.');
+  try {
+    const sheet = getSheet_();
+    const map = getHeaderMap_(sheet);
+    const index = function (title) { return map.index[normalizeHeader_(title)] + 1; };
+    const count = sheet.getLastRow() - 1;
+    const matches = count > 0 ? sheet.getRange(2, index('Submission ID'), count, 1)
+      .createTextFinder(submissionId).matchEntireCell(true).matchCase(true).findAll() : [];
+    if (matches.length !== 1) return fail_('UNAUTHORIZED', 'Invalid receipt upload reference.');
+    const row = matches[0].getRow();
+    if (sheet.getRange(row, index('Receipt Upload Token')).getDisplayValue() !== receiptToken &&
+        CacheService.getScriptCache().get('receipt_recovery_' + submissionId) !== receiptToken) {
+      return fail_('UNAUTHORIZED', 'Invalid receipt upload reference.');
+    }
+    if (sheet.getRange(row, index('Payment Receipt PDF')).getDisplayValue()) {
+      return sendReceiptConfirmation_(sheet, row, map, submissionId);
+    }
+    const encoded = typeof input.receiptBase64 === 'string' ? input.receiptBase64 : '';
+    if (!encoded || encoded.length > 4 * Math.ceil(CONFIG.MAX_RECEIPT_BYTES / 3) ||
+        encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+      return fail_('INVALID_RECEIPT', 'Please upload a PDF no larger than 5 MB.');
+    }
+    let bytes;
+    try { bytes = Utilities.base64Decode(encoded); }
+    catch (err) { return fail_('INVALID_RECEIPT', 'The PDF could not be decoded.'); }
+    if (bytes.length > CONFIG.MAX_RECEIPT_BYTES || bytes.length < 5 ||
+        String.fromCharCode.apply(null, bytes.slice(0, 5)) !== '%PDF-') {
+      return fail_('INVALID_RECEIPT', 'Please upload a valid PDF no larger than 5 MB.');
+    }
+    const folderId = PropertiesService.getScriptProperties().getProperty('RECEIPT_FOLDER_ID');
+    if (!folderId) return fail_('NOT_CONFIGURED', 'Receipt uploads are not available yet. Please contact ' + CONFIG.CONTACT_EMAIL + '.');
+    const folder = DriveApp.getFolderById(folderId);
+    const filename = submissionId + '-receipt.pdf';
+    // Reuse the file if a previous upload saved it but failed to update the Sheet.
+    const existing = folder.getFilesByName(filename);
+    const file = existing.hasNext() ? existing.next() : folder.createFile(Utilities.newBlob(bytes, 'application/pdf', filename));
+    sheet.getRange(row, index('Receipt Uploaded At')).setValue(new Date());
+    if (map.index[normalizeHeader_('Payment Status')] !== undefined) {
+      sheet.getRange(row, index('Payment Status')).setValue('Receipt received — pending review');
+    }
+    // Write the link last: this is the marker used for safe retries.
+    sheet.getRange(row, index('Payment Receipt PDF')).setValue(file.getUrl());
+    SpreadsheetApp.flush();
+    return sendReceiptConfirmation_(sheet, row, map, submissionId);
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function getSpreadsheet_() {
@@ -459,33 +582,119 @@ function columnLetter_(n) {
 }
 
 // ============================================================================
-// EMAILS (optional, never break the registration)
+// EMAILS (attendee confirmation is sent only after receipt upload)
 // ============================================================================
 
-function sendEmails_(d, submissionId) {
-  if (CONFIG.SEND_CONFIRMATION_EMAIL) {
-    try {
-      if (MailApp.getRemainingDailyQuota() > 0) {
-        MailApp.sendEmail({
-          to: d.email,
-          replyTo: CONFIG.CONTACT_EMAIL,
-          subject: 'WACCI 2026 — Registration received (' + submissionId + ')',
-          body:
-            'Dear ' + d.fullName + ',\n\n' +
-            'Thank you for registering for WACCI 2026 (Pucón, Chile, December 14–17, 2026).\n' +
-            'Your reference is ' + submissionId + '.\n\n' +
-            'You will receive a link to the registration payment shortly. Please check your spam folder, just in case.\n' +
-            'After making the payment, upload your receipt here: ' + CONFIG.RECEIPT_UPLOAD_URL + '\n\n' +
-            'Questions: ' + CONFIG.CONTACT_EMAIL + '\n\nWACCI 2026 Organizing Committee',
-        });
-      } else {
-        console.warn('Mail quota exhausted; confirmation not sent to ' + d.email);
-      }
-    } catch (err) {
-      console.error('Confirmation email failed for ' + d.email + ': ' + err);
-    }
-  }
+/** Explicit attendee-facing allowlist. Internal sheet columns never enter the email or PDF. */
+function confirmationDetails_(sheet, row, map) {
+  const fields = [
+    ['Submission ID', 'Registration reference'],
+    ['Full Name', 'Full name'],
+    ['Email', 'Email'],
+    ['Institution', 'Institution / company'],
+    ['Country', 'Country'],
+    ['Paper IDs', 'Paper IDs'],
+    ['Position', 'Position'],
+    ['Registration Fee', 'Selected registration fee'],
+  ];
+  return fields.map(function (field) {
+    const column = map.index[normalizeHeader_(field[0])];
+    return [field[1], sheet.getRange(row, column + 1).getDisplayValue()];
+  }).filter(function (field) { return field[1] !== ''; });
+}
 
+function escapeHtml_(value) {
+  return String(value).replace(/[&<>"']/g, function (ch) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+  });
+}
+
+function confirmationPdfHtml_(details, logo, destination) {
+  const rows = details.map(function (field) {
+    return '<tr><th>' + escapeHtml_(field[0]) + '</th><td>' + escapeHtml_(field[1]) + '</td></tr>';
+  }).join('');
+  return '<!doctype html><html lang="en"><head><meta charset="UTF-8"><style>' +
+    '@page{size:A4;margin:32pt 36pt}body{font-family:Arial,sans-serif;color:#173b48;font-size:10pt;line-height:1.4;margin:0}' +
+    '.brand{width:100%;border-bottom:2pt solid #1684aa;margin-bottom:16pt}.brand td{border:0;padding:0 0 10pt}.brand .event{text-align:right;font-size:17pt;font-weight:bold}' +
+    '.destination{display:block;width:100%;height:auto;margin-bottom:16pt}' +
+    'h1{font-size:23pt;line-height:1.15;margin:0 0 8pt}p{margin:0 0 12pt}.eyebrow{font-size:9pt;color:#25728b;letter-spacing:1pt;font-weight:bold}' +
+    '.details{border-collapse:collapse;width:100%;margin:14pt 0;table-layout:fixed}.details th,.details td{padding:8pt 10pt;border-bottom:1pt solid #dbe7eb;vertical-align:top;text-align:left;overflow-wrap:anywhere;word-wrap:break-word}' +
+    '.details th{width:33%;background:#f1f7f9;font-weight:bold}.details tr{page-break-inside:avoid}' +
+    '.footer{margin-top:18pt;border-top:1pt solid #dbe7eb;padding-top:10pt;font-size:9pt;color:#496774}' +
+    '</style></head><body>' +
+    '<table class="brand"><tr><td><img src="' + logo + '" width="122" height="64" alt="WACCI logo"></td>' +
+    '<td class="event">WACCI 2026<br><span style="font-size:10pt;font-weight:normal">Pucón, Chile · December 14-17, 2026</span></td></tr></table>' +
+    '<img class="destination" src="' + destination + '" alt="Pucón waterfront and Villarrica volcano">' +
+    '<p class="eyebrow">REGISTRATION CONFIRMATION</p><h1>See you in Pucón!</h1>' +
+    '<p>Thank you for completing your registration and submitting your receipt. We look forward to welcoming you to WACCI 2026.</p>' +
+    '<table class="details">' + rows + '</table>' +
+    '<p class="footer">Please keep this confirmation for your records.<br>Questions or corrections? ' + escapeHtml_(CONFIG.CONTACT_EMAIL) +
+    '<br>WACCI 2026 Organizing Committee</p></body></html>';
+}
+
+function confirmationImage_(url) {
+  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (response.getResponseCode() !== 200) throw new Error('Confirmation branding image could not be loaded.');
+  const blob = response.getBlob();
+  const type = blob.getContentType();
+  if (!/^image\/(png|jpeg|webp)$/.test(type)) throw new Error('Invalid confirmation branding image.');
+  return 'data:' + type + ';base64,' + Utilities.base64Encode(blob.getBytes());
+}
+
+/** Receipt persistence succeeds independently of email delivery; retries never upload it twice. */
+function sendReceiptConfirmation_(sheet, row, map, submissionId) {
+  const sentCell = sheet.getRange(row, map.index[normalizeHeader_('Confirmation Email Sent At')] + 1);
+  if (sentCell.getDisplayValue()) {
+    return { ok: true, submissionId: submissionId, receiptSaved: true, confirmationEmailSent: true, alreadyProcessed: true };
+  }
+  try {
+    if (MailApp.getRemainingDailyQuota() < 1) throw new Error('Email quota exhausted.');
+    const sender = CONFIG.CONFIRMATION_FROM;
+    const sendOptions = {};
+    if (Session.getEffectiveUser().getEmail().toLowerCase() !== sender) {
+      if (!GmailApp.getAliases().includes(sender)) {
+        throw new Error('Configure ' + sender + ' as a verified Gmail send-as address.');
+      }
+      sendOptions.from = sender;
+    }
+    const details = confirmationDetails_(sheet, row, map);
+    const email = sheet.getRange(row, map.index[normalizeHeader_('Email')] + 1).getDisplayValue().trim();
+    const name = sheet.getRange(row, map.index[normalizeHeader_('Full Name')] + 1).getDisplayValue();
+    if (!EMAIL_REGEX.test(email)) throw new Error('Invalid registration email.');
+    const html = confirmationPdfHtml_(details, confirmationImage_(CONFIG.CONFIRMATION_LOGO_URL), confirmationImage_(CONFIG.CONFIRMATION_BANNER_URL));
+    const pdf = HtmlService.createHtmlOutput(html).getBlob().getAs('application/pdf').setName(submissionId + '-registration.pdf');
+    const detailText = details.map(function (field) { return field[0] + ': ' + field[1]; }).join('\n');
+    const subject = 'WACCI 2026 - Registration confirmation (' + submissionId + ')';
+    const body = 'Dear ' + name + ',\n\nThank you for completing your WACCI 2026 registration and submitting your receipt.\n' +
+        'We look forward to welcoming you in Pucón, Chile, December 14-17, 2026.\n\n' + detailText +
+        '\n\nYour registration confirmation PDF is attached. Please keep it for your records.\n\n' +
+        'Questions or corrections? ' + CONFIG.CONTACT_EMAIL + '\n\nWACCI 2026 Organizing Committee';
+    GmailApp.sendEmail(email, subject, body, {
+      ...sendOptions,
+      name: 'WACCI 2026 Organizing Committee',
+      replyTo: CONFIG.CONTACT_EMAIL,
+      attachments: [pdf],
+    });
+    sentCell.setValue(new Date());
+    SpreadsheetApp.flush();
+    return { ok: true, submissionId: submissionId, receiptSaved: true, confirmationEmailSent: true };
+  } catch (err) {
+    console.error('Receipt confirmation failed for ' + submissionId + ': ' + err);
+    return {
+      ok: true, submissionId: submissionId, receiptSaved: true, confirmationEmailSent: false,
+      message: 'Your receipt is saved, but we could not send your confirmation email. Please retry or contact ' + CONFIG.CONTACT_EMAIL + '.',
+    };
+  }
+}
+
+/** Run once manually after updating the script to authorize email, image fetching and PDF conversion. Sends no email. */
+function authorizeConfirmationEmail() {
+  const html = confirmationPdfHtml_([['Full name', 'Setup preview']], confirmationImage_(CONFIG.CONFIRMATION_LOGO_URL), confirmationImage_(CONFIG.CONFIRMATION_BANNER_URL));
+  const pdf = HtmlService.createHtmlOutput(html).getBlob().getAs('application/pdf');
+  console.log('Confirmation PDF ready (' + pdf.getBytes().length + ' bytes). Remaining email recipients today: ' + MailApp.getRemainingDailyQuota());
+}
+
+function sendEmails_(d, submissionId) {
   if (CONFIG.ORGANIZER_NOTIFY_EMAIL) {
     try {
       MailApp.sendEmail(
@@ -546,6 +755,10 @@ function shortId_() {
 
 /** Creates the sheet if needed, writes missing headers, formats it. Safe to run many times. */
 function setupSheet() {
+  const properties = PropertiesService.getScriptProperties();
+  if (!properties.getProperty('RECEIPT_FOLDER_ID')) {
+    properties.setProperty('RECEIPT_FOLDER_ID', DriveApp.createFolder('WACCI 2026 Payment Receipts').getId());
+  }
   const ss = getSpreadsheet_();
   let sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
   if (!sheet) sheet = ss.insertSheet(CONFIG.SHEET_NAME);
@@ -590,6 +803,7 @@ function runSelfTests() {
     paperIds: '12, 34',
     position: 'student',
     travelGrant: 'yes',
+    feeWaiver: 'no',
     codeOfConduct: 'accept',
     feeOption: 'advanced',
   };
@@ -600,9 +814,14 @@ function runSelfTests() {
     ['valid non-author drops author fields', w({ authorStatus: 'not_author', paperIds: '', position: '' }), true],
     ['valid professor drops travel grant', w({ position: 'professor', travelGrant: 'yes' }), true],
     ['travel grant required for student', w({ travelGrant: '' }), false, 'travelGrant'],
-    ['travel grant required for postdoc', w({ position: 'postdoc', travelGrant: '' }), false, 'travelGrant'],
+    ['funding not required for postdoc', w({ position: 'postdoc', travelGrant: '', feeWaiver: '' }), true],
+    ['fee waiver required for student', w({ feeWaiver: '' }), false, 'feeWaiver'],
+    ['invalid fee waiver value', w({ feeWaiver: 'maybe' }), false, 'feeWaiver'],
+    ['fee waiver independent of travel grant', w({ travelGrant: 'no', feeWaiver: 'yes' }), true],
     ['travel grant not required for professor', w({ position: 'professor', travelGrant: '' }), true],
-    ['country optional', w({ country: '' }), true],
+    ['country required', w({ country: '' }), false, 'country'],
+    ['Chilean student skips travel grant', w({ country: 'Chile', travelGrant: '' }), true],
+    ['Chilean student still needs waiver answer', w({ country: 'Chile', travelGrant: '', feeWaiver: '' }), false, 'feeWaiver'],
     ['paper IDs with # and ;', w({ paperIds: '#12; 34 / 56' }), true],
     ['missing name', w({ fullName: ' ' }), false, 'fullName'],
     ['invalid email', w({ email: 'not-an-email' }), false, 'email'],
@@ -629,9 +848,9 @@ function runSelfTests() {
 
   // Normalization checks
   const nonAuthor = validate_(w({ authorStatus: 'not_author' }));
-  check_('non-author fields cleared', nonAuthor.ok && nonAuthor.data.paperIds === '' && nonAuthor.data.position === '' && nonAuthor.data.travelGrant === '') || failures++;
+  check_('non-author fields cleared', nonAuthor.ok && nonAuthor.data.paperIds === '' && nonAuthor.data.position === '' && nonAuthor.data.travelGrant === '' && nonAuthor.data.feeWaiver === '') || failures++;
   const prof = validate_(w({ position: 'professor' }));
-  check_('professor travel grant cleared', prof.ok && prof.data.travelGrant === '') || failures++;
+  check_('professor travel grant cleared', prof.ok && prof.data.travelGrant === '' && prof.data.feeWaiver === '') || failures++;
   const ids = validate_(w({ paperIds: '12,12, 34' }));
   check_('paper IDs normalized + deduped', ids.ok && ids.data.paperIds === '12, 34') || failures++;
   check_('email lowercased', validate_(w({ email: 'ADA@Example.COM' })).data.email === 'ada@example.com') || failures++;
@@ -664,7 +883,7 @@ function runEndToEndTest() {
     fullName: 'E2E Test',
     email: email,
     institution: '=1+1 Test Institution',
-    country: '',
+    country: 'Colombia',
     authorStatus: 'author',
     paperIds: '7',
     position: 'postdoc',

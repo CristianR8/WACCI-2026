@@ -41,13 +41,23 @@ The script finds columns **by header text, not by position**. That means:
 | C | `Full Name` | `Ana Pérez` | Extra spaces collapsed. Max 120 chars. |
 | D | `Email` | `ana@uis.edu.co` | Always **lowercase**. Used for the duplicate check. |
 | E | `Institution` | `Universidad Industrial de Santander` | Max 200 chars. |
-| F | `Country` | `Colombia` | **The only optional question** → may be empty. |
+| F | `Country` | `Colombia` | Required country/territory selected from the dropdown. |
 | G | `Author Status` | `Yes, I am a presenting author` | One of the 3 labels below. |
 | H | `Paper IDs` | `12, 34` | EasyChair IDs, stored as **text**. Empty for non-authors. |
 | I | `Position` | `Postdoc` | Empty for non-authors. |
-| J | `Travel Grant` | `Yes` | Required for author students/postdocs; empty for everyone else (not asked). |
-| K | `Code of Conduct` | `Yes, I accept` | Always this value (declining blocks the registration). |
-| L | `Registration Fee` | `Advanced fee (US$100 before November 11)` | One of the 2 labels below. |
+| J | `Travel Grant` | `Yes` | Required for student authors outside Chile; empty for Chilean students and everyone else (not asked). |
+| K | `Registration Fee Waiver` | `No` | Required for student authors; empty for everyone else. |
+| L | `Code of Conduct` | `Yes, I accept` | Always this value (declining blocks the registration). |
+| M | `Registration Fee` | `Advance fee (US$150 by 9 December 2026)` | One of the 2 labels below. |
+
+Additional required headers (appended automatically by `setupSheet()`):
+
+| Header | Content |
+|---|---|
+| `Receipt Upload Token` | Private upload credential. Keep this column and the spreadsheet restricted to organizers. |
+| `Payment Receipt PDF` | Link to the PDF stored in a private Google Drive folder. Empty until uploaded. |
+| `Receipt Uploaded At` | Timestamp of receipt upload. |
+| `Confirmation Email Sent At` | Internal timestamp used to avoid resending a completed confirmation. |
 
 ### Optional organizer column
 
@@ -62,14 +72,15 @@ The script finds columns **by header text, not by position**. That means:
 | Author Status | `Yes, I am a presenting author` · `Yes, I am an author` · `No, I am not` |
 | Position | `Student` · `Postdoc` · `Professor` · *(empty)* |
 | Travel Grant | `Yes` · `No` · *(empty)* |
+| Registration Fee Waiver | `Yes` · `No` · *(empty)* |
 | Code of Conduct | `Yes, I accept` |
-| Registration Fee | `Advanced fee (US$100 before November 11)` · `Pay later (US$130)` |
+| Registration Fee | `Advance fee (US$150 by 9 December 2026)` · `Pay after 9 December 2026 (US$180)` |
 
 Branching (same as the original Google Form):
 
 ```
-Author Status = "No, I am not"  → Paper IDs, Position, Travel Grant are empty
-Position      = "Professor"     → Travel Grant is empty
+Author Status = "No, I am not"  → Paper IDs, Position, Travel Grant, Registration Fee Waiver are empty
+Position      = "Professor" or "Postdoc" → Travel Grant and Registration Fee Waiver are empty
 ```
 
 ## 3. Rules to avoid breaking the connection
@@ -142,3 +153,105 @@ the registration is still saved; only the email is skipped (logged as a warning)
 | `Could not obtain lock` | Many simultaneous submissions | Usually transient; user is told to retry |
 | `No spreadsheet: bind this script…` | Standalone script without ID | Set `CONFIG.SPREADSHEET_ID` |
 | No execution appears at all | Wrong URL, `/dev` URL, or access ≠ *Anyone* | Recheck deployment step 7–9 |
+
+After updating either backend script for the student funding questions, run `setupSheet()` to append the `Registration Fee Waiver` header, then deploy a new Apps Script version. Existing rows are preserved.
+
+
+## Payment step and PDF receipt uploads
+
+1. Replace the deployed script with the updated `Code.gs` **or** `Code.faster.gs` (never both).
+2. Run `setupSheet()` again. It adds the receipt columns without deleting data and creates a private
+   **WACCI 2026 Payment Receipts** Drive folder. Accept the new Drive authorization when prompted.
+   Its ID is saved in the Script Property `RECEIPT_FOLDER_ID`. You may instead set this property to
+   an existing private folder's ID. Share the folder only with committee members who review receipts;
+   sharing the spreadsheet does not automatically grant access to the PDFs.
+3. Publish a **new Apps Script deployment version**. Keep Execute as **Me**, access **Anyone**.
+4. Configure `NEXT_PUBLIC_REGISTRATION_ENDPOINT` (the `/exec` URL) for local development or builds.
+   The form enables submission when that URL is configured.
+5. After a successful registration, Step 2 shows the payment QR and accepts one PDF, up to 5 MB.
+   The server validates its size and PDF header, checks the registration's private upload token,
+   saves the PDF in Drive, and writes its link into that same row. Retries reuse the existing receipt.
+   `Payment Status` becomes **Receipt received — pending review**, never automatically **Paid**.
+6. Test with a real deployment and a test registration before opening registration to attendees:
+   select Chile as a student author (Travel Grant hidden, fee waiver visible), submit, upload a PDF,
+   and confirm the file link and payment review status on that row. Verify unauthorized uploads fail.
+
+### Publish the QR without committing the image
+
+The local image is `public/local-payment/QR_pago_WACCI.png`. The whole folder is ignored by Git.
+GitHub Actions restores it from the `PAYMENT_QR_BASE64` Actions secret before building the site,
+so the image is included in the deployed website without being added to the repository or Git history.
+The QR is publicly accessible on the published website; the secret keeps it out of source control.
+
+From this repository directory, configure the secret once using an account with repository access:
+
+```bash
+gh auth login
+base64 -w 0 public/local-payment/QR_pago_WACCI.png | gh secret set PAYMENT_QR_BASE64 --repo wacci2026/wacci2026.github.io
+```
+
+Then commit/push the workflow change and let the **Deploy to GitHub Pages** workflow finish.
+For future QR changes, update the local PNG, run the secret command again, and rerun the workflow.
+The build deliberately fails if the secret is missing or does not contain a PNG, preserving the
+previous deployment instead of publishing another payment page with a missing QR.
+After deployment, verify `https://wacci2026.github.io/local-payment/QR_pago_WACCI.png` loads.
+Keep Step 2 open until the receipt upload is complete.
+
+Local regression checks: `node tests/registration.cjs` and `node tests/payment-step.cjs` (both backend variants, eligibility, upload
+credentials, PDF rejection, same-row receipt persistence, and retries). These tests use mocks;
+Apps Script authorization and actual Drive/Sheets operations must also be checked in the deployment.
+
+
+## Confirmation email and PDF after receipt upload
+
+The attendee confirmation is sent **after the PDF receipt has been saved**, to the email address
+on that registration row. The attachment includes the WACCI logo and Pucón waterfront image.
+The website then shows a thank-you view and the registered email address; it removes the QR and
+upload form and allows registering another person. The website says the email was sent only when
+Apps Script records when Gmail accepts the confirmation for sending. Inbox delivery is not tracked.
+
+The confirmation with the PDF uses `wacci2026@gmail.com` as its From address.
+If the web app runs as another account, add and verify `wacci2026@gmail.com` in that
+account’s Gmail settings under **Accounts and Import → Send mail as** before updating
+the deployment. Authorize the new Gmail scopes in Apps Script and update the existing
+web app deployment to a new version. If the alias is unavailable, the receipt stays
+saved and the confirmation can be retried after the alias is configured.
+
+Both the email and attachment use an explicit allowlist: registration reference, full name, email,
+institution/company, country, paper IDs, position and selected registration fee. Empty answers are
+omitted. Author Status, Travel Grant, Code of Conduct, Payment Status, Registration Fee Waiver,
+Receipt Upload Token, Payment Receipt PDF, Receipt Uploaded At and the confirmation timestamp
+are never included. Payment approval remains an organizer task.
+
+To activate this update:
+
+1. In the spreadsheet, open **Extensions → Apps Script**.
+2. Replace the existing script contents with this repository's updated
+   `apps-script/registration/Code.gs` (or the faster variant if that is your current version).
+   Preserve custom configuration such as `SPREADSHEET_ID`, `SHEET_NAME` and organizer email.
+3. Save. In the dropdown next to **Run**, choose **setupSheet**, then click **Run**.
+   This appends **Confirmation Email Sent At** without changing existing registrations.
+   Accept the new permissions for sending mail and fetching the branding images.
+4. To check PDF conversion and permissions without sending an email, optionally select
+   **authorizeConfirmationEmail** and click **Run**. The log should report a PDF byte count
+   and remaining recipient quota.
+5. **Deploy → Manage deployments → pencil → Version: New version → Deploy**.
+   Update the existing deployment; the `/exec` URL stays the same.
+6. Publish the website changes as usual. Test the process with an email account you control:
+   register, upload a PDF, confirm the thank-you view contains no QR, and inspect the received
+   email and attached PDF. Actual Apps Script rendering and email delivery require this live check.
+
+The internal sent timestamp makes ordinary retries idempotent. If mail sending or PDF creation
+fails, the receipt remains saved and the thank-you view offers **Retry confirmation email**.
+A retry authenticates against the same registration and does not upload another receipt.
+The email sender is the Google account that executes the Apps Script deployment; replies go to
+`CONFIG.CONTACT_EMAIL`. Google mail/PDF conversion quotas still apply.
+
+Brand assets are configured through `CONFIRMATION_LOGO_URL` and `CONFIRMATION_BANNER_URL`.
+Keep these URLs accessible to Apps Script. The local example in
+`output/pdf/wacci-registration-example.pdf` is rendered from the same HTML template using sample
+attendee information; it is a layout preview, not an actual registration or receipt.
+
+### Verify receipt recovery after deployment
+
+Publish a new version of the active Apps Script deployment using the updated script, then publish the website. With a test registration that has no receipt, reopen the registration page and choose **Resume receipt upload** under Notes. Enter the registered email and confirm that the existing payment step opens directly and saves a PDF to the original row. Check that an unknown email or a registration with a saved receipt cannot reopen the payment step.

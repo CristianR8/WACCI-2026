@@ -1,7 +1,10 @@
 'use client';
 
+import { COUNTRY_OPTIONS } from '@/lib/countries';
+import PaymentStep from './payment-step';
 import React, { useId, useRef, useState } from 'react';
 import {
+  type PaymentDetails,
   AUTHOR_STATUS_OPTIONS,
   CODE_OF_CONDUCT_OPTIONS,
   EMAIL_REGEX,
@@ -12,10 +15,14 @@ import {
   REGISTRATION_INFO,
   TRAVEL_GRANT_OPTIONS,
   asksTravelGrant,
+  asksFeeWaiver,
   isAuthor,
   isValidRegistrationEndpoint,
   parsePaperIds,
 } from '@/lib/registration';
+
+const REGISTRATION_ENABLED = true;
+const SHOW_FEE_AGREEMENT = true;
 
 type FormValues = {
   fullName: string;
@@ -26,6 +33,7 @@ type FormValues = {
   paperIds: string;
   position: string;
   travelGrant: string;
+  feeWaiver: string;
   codeOfConduct: string;
   feeOption: string;
   website: string; // honeypot — must stay empty
@@ -35,7 +43,7 @@ type FieldName = Exclude<keyof FormValues, 'website'>;
 type FieldErrors = Partial<Record<FieldName, string>>;
 
 type ServerResponse =
-  | { ok: true; submissionId: string; alreadyProcessed?: boolean }
+  | { ok: true; submissionId: string; receiptToken: string; alreadyProcessed?: boolean }
   | {
       ok: false;
       code?: string;
@@ -46,7 +54,6 @@ type ServerResponse =
 type Status =
   | { kind: 'idle' }
   | { kind: 'submitting' }
-  | { kind: 'success'; submissionId: string; email: string }
   | { kind: 'error'; message: string };
 
 const INITIAL_VALUES: FormValues = {
@@ -58,6 +65,7 @@ const INITIAL_VALUES: FormValues = {
   paperIds: '',
   position: '',
   travelGrant: '',
+  feeWaiver: '',
   codeOfConduct: '',
   feeOption: '',
   website: '',
@@ -73,6 +81,7 @@ const FIELD_ORDER: FieldName[] = [
   'paperIds',
   'position',
   'travelGrant',
+  'feeWaiver',
   'codeOfConduct',
   'feeOption',
 ];
@@ -109,8 +118,8 @@ function validate(values: FormValues): FieldErrors {
   else if (institution.length > FIELD_LIMITS.institution)
     errors.institution = `Maximum ${FIELD_LIMITS.institution} characters.`;
 
-  if (country.length > FIELD_LIMITS.country)
-    errors.country = `Maximum ${FIELD_LIMITS.country} characters.`;
+  if (!COUNTRY_OPTIONS.some((option) => option === country))
+    errors.country = 'Please select your country of origin.';
 
   if (!values.authorStatus) errors.authorStatus = 'Please select an option.';
 
@@ -124,14 +133,17 @@ function validate(values: FormValues): FieldErrors {
     if (!values.position) errors.position = 'Please select your position.';
   }
 
-  if (asksTravelGrant(values.authorStatus, values.position) && !values.travelGrant)
+  if (asksTravelGrant(values.authorStatus, values.position, values.country) && !values.travelGrant)
     errors.travelGrant = 'Please select an option.';
+
+  if (asksFeeWaiver(values.authorStatus, values.position) && !values.feeWaiver)
+    errors.feeWaiver = 'Please select an option.';
 
   if (!values.codeOfConduct) errors.codeOfConduct = 'Please select an option.';
   else if (values.codeOfConduct !== 'accept')
     errors.codeOfConduct = 'Accepting the Code of Conduct is required to attend WACCI 2026.';
 
-  if (!values.feeOption) errors.feeOption = 'Please select an option.';
+  if (SHOW_FEE_AGREEMENT && !values.feeOption) errors.feeOption = 'Please select an option.';
 
   return errors;
 }
@@ -139,7 +151,7 @@ function validate(values: FormValues): FieldErrors {
 /** Only send the answers to questions the user actually saw (mirrors the Google Form branching). */
 function buildPayload(values: FormValues, token: string) {
   const author = isAuthor(values.authorStatus);
-  const grant = asksTravelGrant(values.authorStatus, values.position);
+  const grant = asksTravelGrant(values.authorStatus, values.position, values.country);
   return {
     submissionToken: token,
     fullName: collapse(values.fullName),
@@ -150,13 +162,22 @@ function buildPayload(values: FormValues, token: string) {
     paperIds: author ? (parsePaperIds(values.paperIds) ?? []).join(', ') : '',
     position: author ? values.position : '',
     travelGrant: grant ? values.travelGrant : '',
+    feeWaiver: asksFeeWaiver(values.authorStatus, values.position) ? values.feeWaiver : '',
     codeOfConduct: values.codeOfConduct,
     feeOption: values.feeOption,
     website: values.website,
   };
 }
 
-export default function RegistrationForm() {
+export default function RegistrationForm({
+  payment,
+  onRegistered,
+  onRegisterAnother,
+}: {
+  payment: PaymentDetails | null;
+  onRegistered: (details: PaymentDetails) => void;
+  onRegisterAnother: () => void;
+}) {
   const [values, setValues] = useState<FormValues>(INITIAL_VALUES);
   const [errors, setErrors] = useState<FieldErrors>({});
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
@@ -164,13 +185,13 @@ export default function RegistrationForm() {
   // so the Apps Script can recognise a duplicate and not write a second row.
   const tokenRef = useRef<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
   const idPrefix = useId();
 
   const endpointConfigured = isValidRegistrationEndpoint(REGISTRATION_ENDPOINT);
   const submitting = status.kind === 'submitting';
   const showAuthorSection = isAuthor(values.authorStatus);
-  const showTravelGrant = asksTravelGrant(values.authorStatus, values.position);
+  const showFeeWaiver = asksFeeWaiver(values.authorStatus, values.position);
+  const showTravelGrant = asksTravelGrant(values.authorStatus, values.position, values.country);
 
   function setField<K extends keyof FormValues>(name: K, value: FormValues[K]) {
     setValues((prev) => ({ ...prev, [name]: value }));
@@ -191,7 +212,7 @@ export default function RegistrationForm() {
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (submitting) return;
+    if (!REGISTRATION_ENABLED || submitting) return;
 
     const clientErrors = validate(values);
     setErrors(clientErrors);
@@ -234,10 +255,10 @@ export default function RegistrationForm() {
       }
 
       if (data.ok) {
-        setStatus({ kind: 'success', submissionId: data.submissionId, email: payload.email });
+        onRegistered({ submissionId: data.submissionId, receiptToken: data.receiptToken, email: payload.email });
+        setStatus({ kind: 'idle' });
         setValues(INITIAL_VALUES);
         tokenRef.current = null;
-        containerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         return;
       }
 
@@ -269,54 +290,13 @@ export default function RegistrationForm() {
   const errorId = (name: string) => `${idPrefix}-${name}-error`;
 
   return (
-    <div ref={containerRef} className="scroll-mt-28">
-      {status.kind === 'success' ? (
+    <div>
+      {payment ? (
         <div className="p-6 md:p-8 space-y-6" role="status" aria-live="polite">
-          <div className="flex items-center gap-3">
-            <span
-              className="flex-shrink-0 w-12 h-12 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center text-2xl"
-              aria-hidden="true"
-            >
-              ✓
-            </span>
-            <div>
-              <h2 className="text-2xl font-extrabold text-primary-500">Registration received</h2>
-              <p className="text-sm text-gray-500">
-                Reference:{' '}
-                <span className="font-mono font-semibold text-gray-700">{status.submissionId}</span>
-              </p>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-primary-100 bg-primary-50 p-5 space-y-3 text-gray-700 leading-relaxed">
-            <h3 className="text-sm font-bold uppercase tracking-widest text-primary-600">
-              Final steps
-            </h3>
-            <p>
-              You&apos;ll receive a link to the registration payment at{' '}
-              <span className="font-semibold">{status.email}</span> shortly. Please check your spam
-              folder, just in case.
-            </p>
-            <p>
-              After making the payment, upload your receipt here:{' '}
-              <a
-                href={REGISTRATION_INFO.receiptUploadUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-semibold text-primary-500 underline underline-offset-4 hover:text-primary-700"
-              >
-                {REGISTRATION_INFO.receiptUploadUrl}
-              </a>
-            </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setStatus({ kind: 'idle' })}
-            className="text-sm font-semibold text-primary-500 underline underline-offset-4 hover:text-primary-700"
-          >
-            Register another person
-          </button>
+          <PaymentStep
+            {...payment}
+            onRegisterAnother={onRegisterAnother}
+          />
         </div>
       ) : (
         <form
@@ -394,17 +374,26 @@ export default function RegistrationForm() {
                 error={errors.institution}
                 onChange={(v) => setField('institution', v)}
               />
-              <TextField
-                id={fieldId('country')}
-                errorId={errorId('country')}
-                name="country"
-                label="Country of origin"
-                autoComplete="country-name"
-                maxLength={FIELD_LIMITS.country}
-                value={values.country}
-                error={errors.country}
-                onChange={(v) => setField('country', v)}
-              />
+              <div className="space-y-1.5">
+                <label htmlFor={fieldId('country')} className="block text-sm font-semibold text-gray-800">
+                  Country of origin<RequiredMark />
+                </label>
+                <select
+                  id={fieldId('country')}
+                  name="country"
+                  autoComplete="country-name"
+                  required
+                  value={values.country}
+                  onChange={(e) => setField('country', e.target.value)}
+                  aria-invalid={Boolean(errors.country)}
+                  aria-describedby={errors.country ? errorId('country') : undefined}
+                  className="w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-gray-900 focus:ring-2 focus:ring-primary-300"
+                >
+                  <option value="">Select your country</option>
+                  {COUNTRY_OPTIONS.map((country) => <option key={country} value={country}>{country}</option>)}
+                </select>
+                {errors.country && <p id={errorId('country')} className="text-sm text-red-600">{errors.country}</p>}
+              </div>
             </Section>
 
             <Section title="Conference Authorship">
@@ -448,17 +437,29 @@ export default function RegistrationForm() {
               </Section>
             )}
 
-            {showTravelGrant && (
-              <Section title="Travel Grant">
-                <RadioGroup
+            {showFeeWaiver && (
+              <Section title="Student Financial Support">
+                {showTravelGrant && <RadioGroup
                   name="travelGrant"
                   errorId={errorId('travelGrant')}
                   required
                   legend={`Do you want to apply for the WACCI Travel Grant (${REGISTRATION_INFO.travelGrantAmount})?`}
+                  description={<p className="text-red-600">Applying does not guarantee an award. Travel grants are subject to available funding and approval by the organizing committee.</p>}
                   options={TRAVEL_GRANT_OPTIONS}
                   value={values.travelGrant}
                   error={errors.travelGrant}
                   onChange={(v) => setField('travelGrant', v)}
+                />}
+                <RadioGroup
+                  name="feeWaiver"
+                  errorId={errorId('feeWaiver')}
+                  required
+                  legend={`Do you want to apply for a registration fee waiver (${REGISTRATION_INFO.registrationFeeWaiverAmount})?`}
+                  description={<p className="text-red-600">Applying does not guarantee a fee waiver. Waivers are subject to availability and approval by the organizing committee.</p>}
+                  options={TRAVEL_GRANT_OPTIONS}
+                  value={values.feeWaiver}
+                  error={errors.feeWaiver}
+                  onChange={(v) => setField('feeWaiver', v)}
                 />
               </Section>
             )}
@@ -484,16 +485,18 @@ export default function RegistrationForm() {
                 error={errors.codeOfConduct}
                 onChange={(v) => setField('codeOfConduct', v)}
               />
-              <RadioGroup
-                name="feeOption"
-                errorId={errorId('feeOption')}
-                required
-                legend={`By submitting, you agree to pay the advanced registration fee of ${REGISTRATION_INFO.advancedFee} before ${REGISTRATION_INFO.advancedDeadline}?`}
-                options={FEE_OPTIONS}
-                value={values.feeOption}
-                error={errors.feeOption}
-                onChange={(v) => setField('feeOption', v)}
-              />
+              {SHOW_FEE_AGREEMENT && (
+                <RadioGroup
+                  name="feeOption"
+                  errorId={errorId('feeOption')}
+                  required
+                  legend={`By submitting, you agree to pay the advance registration fee of ${REGISTRATION_INFO.advancedFee} by ${REGISTRATION_INFO.advancedDeadline}?`}
+                  options={FEE_OPTIONS}
+                  value={values.feeOption}
+                  error={errors.feeOption}
+                  onChange={(v) => setField('feeOption', v)}
+                />
+              )}
             </Section>
           </fieldset>
 
@@ -508,7 +511,7 @@ export default function RegistrationForm() {
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={!REGISTRATION_ENABLED || submitting}
             className="w-full inline-flex items-center justify-center gap-2 px-8 py-4 bg-primary-500 text-white text-base font-semibold rounded-[20px] shadow-lg shadow-primary-500/20 transition-all duration-300 hover:bg-primary-600 hover:-translate-y-0.5 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:translate-y-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2"
           >
             {submitting ? (
